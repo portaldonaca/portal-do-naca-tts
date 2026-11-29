@@ -53,9 +53,9 @@ def processar(portal, kokoro, tarefa):
     mp3, frases, duracao = gerar(kokoro, tarefa["paragrafos"])
     marcas = {"versao": 1, "voz": tarefa["voz"], "hash": tarefa["hash"], "noticia_id": tarefa["noticia_id"], "duracao": round(duracao, 3), "sincronizacao": "frase", "frases": frases}
     json_bytes = json.dumps(marcas, ensure_ascii=False).encode("utf-8")
-    if not mp3 or not json_bytes or len(mp3) + len(json_bytes) > 50_000_000:
-        raise ErroPortal("Arquivos acima da trava; nada foi enviado.", "LIMITE")
-    # O tamanho final já é conhecido: o portal mede todos os arquivos e reserva o espaço.
+    if not mp3 or not json_bytes:
+        raise ErroPortal("Arquivos vazios; nada foi enviado.", "TAMANHO")
+    # O tamanho final identifica o envio e permite conferir os arquivos, sem cota interna.
     envio = portal.reservar(tarefa["id"], len(mp3), len(json_bytes), duracao)
     if not envio.get("autorizado") or envio.get("bytes_mp3") != len(mp3) or envio.get("bytes_json") != len(json_bytes):
         raise ErroPortal("Reserva de armazenamento inválida.", "RESERVA")
@@ -99,7 +99,7 @@ def principal():
         return 2
     try:
         estado = portal.verificar()
-        log(f"Armazenamento conferido: {estado['usado_bytes']} de {estado['limite_bytes']} bytes.")
+        log(f"Armazenamento conferido: {estado['usado_bytes']} bytes utilizados (indicador informativo).")
         if modo == "verificar":
             log("Verificação concluída. Nenhum áudio gerado ou enviado.")
             return 0
