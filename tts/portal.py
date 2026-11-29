@@ -1,8 +1,9 @@
 import json
+import os
 import urllib.error
 import urllib.request
 
-PROTOCOLO = "dora-manual-v2"
+PROTOCOLO = "dora-auto-v3"
 
 
 class ErroPortal(Exception):
@@ -27,7 +28,7 @@ class Portal:
         self.url, self.token, self.execucao = url, token, execucao
 
     def chamar(self, corpo):
-        corpo = {**corpo, "protocolo": PROTOCOLO, "execucao": self.execucao}
+        corpo = {**corpo, "protocolo": PROTOCOLO, "execucao": self.execucao, "origem": os.environ.get("GITHUB_EVENT_NAME", "workflow_dispatch")}
         status, bruto = _enviar(self.url, json.dumps(corpo).encode(), {"content-type": "application/json", "x-tts-token": self.token})
         try:
             dados = json.loads(bruto.decode("utf-8"))

@@ -65,81 +65,130 @@ def processar(portal, kokoro, tarefa):
     return len(frases), duracao, len(mp3) + len(json_bytes)
 
 
+def saida(continuar=False, cadeia=0):
+    caminho = os.environ.get("GITHUB_OUTPUT")
+    if caminho:
+        with open(caminho, "a", encoding="utf-8") as arquivo:
+            arquivo.write(f"continuar={'true' if continuar else 'false'}\nproxima_cadeia={cadeia + 1}\n")
+
+
 def principal():
+    saida()
     url, token = os.environ.get("TTS_URL", ""), os.environ.get("TTS_TOKEN", "")
     if not url.startswith("https://") or not token:
         log("Os acessos existentes do trabalhador não estão disponíveis.")
         return 2
-    # Dupla proteção: o workflow e este arquivo recusam eventos automáticos e repositórios privados.
-    if os.environ.get("GITHUB_EVENT_NAME") != "workflow_dispatch" or os.environ.get("DORA_REPOSITORIO_PUBLICO") != "true":
-        log("Somente execução manual em repositório público é permitida nesta etapa.")
+    if os.environ.get("GITHUB_EVENT_NAME") not in ("workflow_dispatch", "schedule") or os.environ.get("DORA_REPOSITORIO_PUBLICO") != "true":
+        log("Evento ou repositório não permitido.")
         return 2
     try:
         maximo = int(os.environ.get("MAX_TAREFAS", "5"))
         limite_tempo = max(60, min(1500, int(os.environ.get("TEMPO_MAX_SEG", "1500"))))
+        cadeia = int(os.environ.get("CADEIA_DORA", "0"))
     except ValueError:
         log("Quantidade ou tempo inválido.")
         return 2
-    if not 1 <= maximo <= 5:
-        log("Escolha de uma a cinco notícias.")
+    if not 1 <= maximo <= 5 or not 0 <= cadeia <= 12:
+        log("Limite de segurança inválido.")
         return 2
-    execucao = os.environ.get("GITHUB_RUN_ID", "") + "-" + os.environ.get("GITHUB_RUN_ATTEMPT", "")
-    portal = Portal(url, token, execucao)
+    prefixo = os.environ.get("GITHUB_RUN_ID", "") + "-" + os.environ.get("GITHUB_RUN_ATTEMPT", "")
+    portal = Portal(url, token, prefixo + "-0")
     modo = os.environ.get("MODO_DORA", "verificar")
     if modo not in ("verificar", "gerar"):
         log("Modo inválido.")
         return 2
     try:
-        situacao = portal.verificar()
-        log(f"Armazenamento conferido: {situacao['usado_bytes']} de {situacao['limite_bytes']} bytes.")
-        if not situacao.get("ativo"):
-            log("Lotes pausados ou limite atingido. Confira o painel do portal.")
-            return 1
+        estado = portal.verificar()
+        log(f"Armazenamento conferido: {estado['usado_bytes']} de {estado['limite_bytes']} bytes.")
         if modo == "verificar":
             log("Verificação concluída. Nenhum áudio gerado ou enviado.")
             return 0
-        situacao = portal.iniciar(maximo)
+        if not estado.get("ativo"):
+            log("Processamento desligado ou pausado no portal. Nenhum áudio gerado.")
+            return 0
     except ErroPortal as erro:
         log(str(erro))
         return 1
-    feitas = 0
     inicio = time.monotonic()
-    tarefa = None
+    feitas = removidos = lotes = 0
+    kokoro = None
+    vazios = 0
     try:
-        pasta = Path(os.environ.get("MODELO_DIR", "modelo"))
-        modelo.garantir_arquivos(pasta)
-        kokoro = modelo.Kokoro(pasta, "pf_dora")
-        for _ in range(maximo):
-            if time.monotonic() - inicio >= limite_tempo:
-                log("Tempo reservado ao lote encerrado; as restantes ficam para a próxima execução.")
-                break
-            tarefa = portal.proxima()
-            if not tarefa:
-                log("Lote encerrado ou fila sem notícias pendentes.")
-                break
-            frases, duracao, tamanho = processar(portal, kokoro, tarefa)
-            feitas += 1
-            log(f"Notícia {tarefa['noticia_id']}: pronta, {frases} frases, {duracao:.1f} s, {tamanho} bytes.")
+        while lotes < 100 and time.monotonic() - inicio < limite_tempo:
+            lotes += 1
+            portal.execucao = prefixo + "-" + str(lotes)
             tarefa = None
+            aberto = False
+            feitas_lote = 0
+            try:
+                estado = portal.iniciar(maximo)
+                aberto = True
+                removidos += estado.get("removidos", 0)
+                if estado.get("limpeza_pendente"):
+                    log("Manutenção avançou; continuando a conferência antes de gerar.")
+                    continue
+                if not estado.get("ativo") or estado.get("pendentes", 0) == 0:
+                    log("Fila atual sem notícias elegíveis para geração.")
+                    break
+                if kokoro is None:
+                    pasta = Path(os.environ.get("MODELO_DIR", "modelo"))
+                    modelo.garantir_arquivos(pasta)
+                    kokoro = modelo.Kokoro(pasta, "pf_dora")
+                for _ in range(maximo):
+                    if time.monotonic() - inicio >= limite_tempo:
+                        break
+                    tarefa = portal.proxima()
+                    if not tarefa:
+                        break
+                    try:
+                        frases, duracao, tamanho = processar(portal, kokoro, tarefa)
+                    except ErroPortal as erro:
+                        if erro.codigo == "CONTEUDO_ALTERADO":
+                            log("Uma notícia mudou durante a geração; a fila será atualizada.")
+                            tarefa = None
+                            continue
+                        raise
+                    feitas += 1
+                    feitas_lote += 1
+                    log(f"Notícia {tarefa['noticia_id']}: pronta, {frases} frases, {duracao:.1f} s, {tamanho} bytes.")
+                    tarefa = None
+            except Exception as erro:
+                codigo = erro.codigo if isinstance(erro, ErroPortal) else "GERACAO"
+                log(f"Processamento interrompido ({codigo}). Nenhuma próxima notícia será iniciada.")
+                if aberto:
+                    try:
+                        if tarefa:
+                            portal.falhar(tarefa["id"], codigo)
+                        else:
+                            portal.pausar()
+                    except ErroPortal:
+                        log("A revisão do lote pode ser necessária no painel.")
+                return 1
+            finally:
+                if aberto:
+                    try:
+                        estado = portal.encerrar()
+                    except ErroPortal:
+                        log("Há uma execução ou envio pendente de conferência. Continuação interrompida.")
+                        return 1
+            log(f"Lote {lotes}: {feitas_lote} notícia(s) concluída(s).")
+            if not estado.get("ativo") or estado.get("pendentes", 0) == 0:
+                break
+            vazios = vazios + 1 if feitas_lote == 0 else 0
+            if vazios >= 2:
+                log("Fila sem avanço; aguardando o próximo ciclo de segurança.")
+                break
+        continuar = estado.get("ativo", False) and estado.get("pendentes", 0) > 0 and (feitas > 0 or removidos > 0) and vazios < 2
+        if continuar and cadeia < 12:
+            saida(True, cadeia)
+            log("Fila restante será continuada automaticamente em outra execução.")
+        elif continuar:
+            log("Limite de continuações deste ciclo alcançado; o agendamento retomará a fila.")
+        log(f"Resumo: {feitas} notícia(s) concluída(s), {lotes} lote(s), {removidos} arquivo(s) obsoleto(s) removido(s).")
         return 0
-    except Exception as erro:
-        # Nunca imprime URLs assinadas, textos de notícias ou os acessos do trabalhador.
-        codigo = erro.codigo if isinstance(erro, ErroPortal) else "GERACAO"
-        log(f"Lote interrompido ({codigo}). Nenhuma próxima notícia será iniciada.")
-        try:
-            if tarefa:
-                portal.falhar(tarefa["id"], codigo)
-            else:
-                portal.pausar()
-        except ErroPortal:
-            log("A revisão do lote pode ser necessária no painel.")
+    except Exception:
+        log("Execução interrompida por falha de controle; não haverá continuação imediata.")
         return 1
-    finally:
-        try:
-            portal.encerrar()
-        except ErroPortal:
-            log("Há uma execução ou um envio pendente de conferência; não inicie outro lote.")
-        log(f"Resumo desta execução: {feitas} notícia(s) concluída(s).")
 
 
 if __name__ == "__main__":
